@@ -1,0 +1,13 @@
+{
+  "name": "diandian-caijing-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "典典财经独立站（Cloudflare Workers，国内不用节点可访问）",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "test": "node test/smoke.mjs",
+    "deploy": "npx wrangler deploy"
+  },
+  "license": "MIT"
+}
