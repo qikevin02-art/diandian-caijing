@@ -142,6 +142,9 @@ $('#settingsBtn').onclick = () => {
       </div>
       <p><input id="llmKey" type="password" placeholder="API Key（可选）" value="${esc(store.get('dd-llm', {}).key || '')}"></p>
       <button class="btn" id="saveLlm">保存 AI 配置</button>
+      <h3>添加到手机主屏幕</h3>
+      <p class="meta">${isStandalone() ? '你正在以主屏幕 App 方式打开本站。' : '把本站添加到主屏幕后，桌面会出现「典典财经」图标，点开全屏打开，像 App 一样用。安卓：点下面按钮（浏览器支持时）或浏览器菜单 ⋮ →「添加到主屏幕 / 安装应用」；iPhone Safari：点「分享」→「添加到主屏幕」。行情数据仍需联网加载。'}</p>
+      ${isStandalone() ? '' : '<button class="btn" id="installBtn2">添加到主屏幕</button>'}
     </div>`;
     const rerender = () => { saveAll(); document.body.classList.toggle('red-down', !settings.redUp); $('#settingsBtn').click(); };
     body.querySelector('#redUp').onclick = () => { settings.redUp = true; rerender(); };
@@ -152,6 +155,8 @@ $('#settingsBtn').onclick = () => {
       store.set('dd-llm', { base: body.querySelector('#llmBase').value.trim(), model: body.querySelector('#llmModel').value.trim(), key: body.querySelector('#llmKey').value.trim() });
       toast('AI 配置已保存到本浏览器');
     };
+    const ib = body.querySelector('#installBtn2');
+    if (ib) ib.onclick = promptInstall;
   });
 };
 
@@ -1843,6 +1848,33 @@ async function pageStrategy(app) {
       });
     }, 180);
   };
+}
+
+// ---------- PWA：添加到主屏幕 ----------
+let installPrompt = null;
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  const btn = $('#installBtn');
+  if (btn && !isStandalone()) btn.hidden = false;
+});
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  const btn = $('#installBtn');
+  if (btn) btn.hidden = true;
+  toast('已添加到主屏幕');
+});
+async function promptInstall() {
+  if (!installPrompt) { toast('请用浏览器菜单「添加到主屏幕」，说明在页脚和设置里'); return; }
+  installPrompt.prompt();
+  const choice = await installPrompt.userChoice.catch(() => null);
+  if (choice && choice.outcome === 'accepted') { const btn = $('#installBtn'); if (btn) btn.hidden = true; }
+  installPrompt = null;
+}
+{ const btn = $('#installBtn'); if (btn) btn.onclick = promptInstall; }
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
 
 // ---------- 启动 ----------

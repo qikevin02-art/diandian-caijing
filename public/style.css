@@ -116,3 +116,4 @@ body{overflow-x:hidden}
 .minority{background:var(--blue-bg);border-radius:12px;padding:10px 12px;margin-bottom:10px}
 svg.equity{width:100%;height:auto;display:block}
 @media(max-width:560px){.tagline{display:none}.head-meta{font-size:11px}}
+.head-actions{display:flex;gap:6px;flex:none}

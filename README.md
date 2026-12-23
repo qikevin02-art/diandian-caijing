@@ -90,3 +90,7 @@ wrangler.jsonc   Cloudflare 配置
 借鉴设计：ZhuLinsen/daily_stock_analysis（MIT）、run-bigpig/jcp（MIT）、
 Open-Dev-Society/OpenStock（AGPL-3.0，仅布局思路）、HuaYaoAI/FinGenius（GPL-3.0，仅多专家思路）、
 waditu/czsc（缠论结构参考）。本站K线使用 TradingView Lightweight Charts（Apache-2.0，已随站打包在 public/vendor/）。
+
+## PWA（添加到主屏幕）
+
+本站支持 PWA：安卓 Chrome 打开后点右上角「添加到主屏幕」（或浏览器菜单 ⋮ → 添加到主屏幕/安装应用），iPhone Safari 点「分享」→「添加到主屏幕」，桌面会出现「典典财经」图标并全屏打开。应用壳与静态资源由 service worker（`public/sw.js`）缓存，离线可打开壳；`/api/` 行情数据只走网络不缓存，离线如实提示，不拿旧数据冒充实时。图标为本站自绘（黑底白字「典」），PNG 以 base64 内嵌在 `src/icons.js`、由 Worker 在 `/icons/*` 输出（仓库快照只含文本文件）。

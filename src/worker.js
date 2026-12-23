@@ -2,6 +2,8 @@
 // 数据以东方财富公开行情接口为主（国内可直连），服务端转发、竞速多主机并缓存。
 // 国外源（Polymarket 等）仅作可选，失败不影响核心功能。
 
+import { iconResponse } from './icons.js';
+
 const EM_HOSTS = ['48.push2.eastmoney.com', '82.push2.eastmoney.com', '17.push2.eastmoney.com', '29.push2.eastmoney.com', '79.push2.eastmoney.com'];
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15';
 
@@ -349,6 +351,10 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname;
+    if (p.startsWith('/icons/')) {
+      const icon = iconResponse(p);
+      if (icon) return icon;
+    }
     if (!p.startsWith('/api/')) {
       if (env?.ASSETS) return env.ASSETS.fetch(request);
       return new Response('Not Found', { status: 404 });
