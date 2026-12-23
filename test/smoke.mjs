@@ -21,6 +21,11 @@ const cases = [
   ['量能异动', '/api/volume', j => Array.isArray(j.rows)],
   ['全球情绪(国内)', '/api/sentiment', j => j.date && (j.ztCount != null || j.hot?.length)],
   ['市场周期', '/api/cycle', j => j.items?.length === 12],
+  ['K线(茅台分时1分钟)', '/api/kline?secid=1.600519&klt=1&limit=60', j => j.bars?.length > 10],
+  ['板块搜索(半导体)', '/api/sectors?q=' + encodeURIComponent('半导体'), j => j.rows?.length > 0 && j.rows.every(r => r.name.includes('半导体'))],
+  ['领跌板块(po=0)', '/api/sectors?pz=5&sort=f3&po=0', j => j.rows?.length > 0],
+  ['热议(取不到返回空并标注)', '/api/discussion', j => Array.isArray(j.rows) && (j.rows.length > 0 || !!j.error)],
+  ['Polymarket(不可用返回空)', '/api/polymarket', j => Array.isArray(j.rows)],
 ];
 let pass = 0;
 for (const [name, path, check] of cases) {

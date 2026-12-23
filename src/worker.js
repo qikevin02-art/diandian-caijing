@@ -90,7 +90,7 @@ async function search(q) {
   }));
 }
 async function kline(secid, klt = '101', limit = 600) {
-  const days = klt === '101' ? Math.ceil(limit * 1.6) : klt === '102' ? limit * 8 : klt === '103' ? limit * 32 : 30;
+  const days = klt === '101' ? Math.ceil(limit * 1.6) : klt === '102' ? limit * 8 : klt === '103' ? limit * 32 : klt === '1' ? 7 : 30;
   const beg = ymd(beijingDate(-days));
   const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&beg=${beg}&end=20500101`;
   let j, lastErr;
@@ -138,14 +138,18 @@ async function news() {
 }
 
 // ---------- 板块 ----------
-async function sectors(type = 'industry', pn = 1, pz = 60, sort = 'f3') {
+async function sectors(type = 'industry', pn = 1, pz = 60, sort = 'f3', po = '1', q = '') {
   const fs = type === 'concept' ? 'm:90+t:3+f:!50' : 'm:90+t:2+f:!50';
-  const j = await emGet(`/api/qt/clist/get?pn=${pn}&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=${sort}&fs=${encodeURIComponent(fs)}&fields=f12,f14,f2,f3,f6,f62,f184,f104,f105,f128,f136`);
-  return { total: j.data?.total || 0, rows: (j.data?.diff || []).map(d => ({
+  // 搜索时一次取全量再按名称/代码过滤（板块总数数百，接口可返回）
+  const reqPn = q ? 1 : pn, reqPz = q ? 600 : pz;
+  const j = await emGet(`/api/qt/clist/get?pn=${reqPn}&pz=${reqPz}&po=${po === '0' ? 0 : 1}&np=1&fltt=2&invt=2&fid=${sort}&fs=${encodeURIComponent(fs)}&fields=f12,f14,f2,f3,f6,f62,f184,f104,f105,f128,f136`);
+  let rows = (j.data?.diff || []).map(d => ({
     code: d.f12, name: d.f14, price: num(d.f2), pct: num(d.f3), amount: num(d.f6),
     mainInflow: num(d.f62), mainRatio: num(d.f184), upCount: num(d.f104), downCount: num(d.f105),
     leader: d.f128 && d.f128 !== '-' ? d.f128 : null, leaderPct: num(d.f136),
-  })) };
+  }));
+  if (q) rows = rows.filter(r => (r.name || '').includes(q) || (r.code || '').includes(q));
+  return { total: q ? rows.length : (j.data?.total || 0), rows };
 }
 async function sectorStocks(code, pz = 50) {
   const j = await emGet(`/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${encodeURIComponent('b:' + code)}&fields=${QUOTE_FIELDS}`);
@@ -285,11 +289,25 @@ async function sentiment() {
   };
 }
 async function polymarket() {
-  const j = await fetchJSON('https://gamma-api.polymarket.com/markets?limit=24&active=true&closed=false&order=volume24hr&ascending=false', { timeout: 7000 });
+  const j = await fetchJSON('https://gamma-api.polymarket.com/markets?limit=60&active=true&closed=false&order=volume24hr&ascending=false', { timeout: 7000 });
   return (Array.isArray(j) ? j : []).map(m => ({
     title: m.question, prob: m.outcomePrices ? Math.round(parseFloat(JSON.parse(m.outcomePrices)[0]) * 100) : null,
     vol24: num(m.volume24hr), end: (m.endDate || '').slice(0, 10),
   })).filter(x => x.title);
+}
+
+// ---------- 热议（Reddit 公开接口尝试；X 无免费公开源） ----------
+// 服务端直连 Reddit 不用节点大概率被拒：取到才返回真实帖子，取不到返回空并如实标注，绝不编造。
+async function discussion() {
+  const j = await fetchJSON('https://www.reddit.com/r/stocks/hot.json?limit=12&raw_json=1', { timeout: 7000 });
+  const rows = (j?.data?.children || []).map(c => c.data).filter(d => d && d.title).map(d => ({
+    title: d.title, source: 'Reddit r/' + (d.subreddit || 'stocks'),
+    score: num(d.score), comments: num(d.num_comments),
+    url: d.permalink ? 'https://www.reddit.com' + d.permalink : '',
+    time: d.created_utc ? new Date(d.created_utc * 1000).toISOString() : '',
+  }));
+  if (!rows.length) throw new Error('Reddit 暂未返回热议数据');
+  return rows;
 }
 
 // ---------- 市场周期（本站口径 12 项，东方财富数据 + 历史分位评分） ----------
@@ -315,7 +333,7 @@ async function cycle() {
     try {
       const s = await seriesStats(secid);
       const score = kind === 'inverse' ? 100 - s.pctile : s.pctile;
-      return { name, value: s.last, date: s.date, score, vsMa200: s.vsMa200, change5: s.change5,
+      return { name, secid, value: s.last, date: s.date, score, vsMa200: s.vsMa200, change5: s.change5,
         note: `近3年历史分位 ${s.pctile}%，距200日均线 ${s.vsMa200 ?? '—'}%` };
     } catch { return { name, value: null, score: null, note: '暂无数据' }; }
   }));
@@ -355,8 +373,8 @@ export default {
         return json({ groups: INDICES.map(([group, secid, name]) => ({ group, secid, name, ...(byCode.get(secid.split('.')[1]) || {}) })),
           updatedAt: nowISO(), source: '东方财富公开行情' }, 200, 30);
       }
-      if (p === '/api/news') return json({ rows: await cached(ctx, 'news', 600, news), updatedAt: nowISO() }, 200, 60);
-      if (p === '/api/sectors') return json({ ...(await sectors(q.get('type') || 'industry', +(q.get('pn') || 1), Math.min(200, +(q.get('pz') || 60)), q.get('sort') || 'f3')), source: '东方财富公开行情' }, 200, 60);
+      if (p === '/api/news') return json({ rows: q.get('refresh') ? await news() : await cached(ctx, 'news', 600, news), updatedAt: nowISO() }, 200, 60);
+      if (p === '/api/sectors') return json({ ...(await sectors(q.get('type') || 'industry', +(q.get('pn') || 1), Math.min(200, +(q.get('pz') || 60)), q.get('sort') || 'f3', q.get('po') || '1', (q.get('q') || '').slice(0, 30))), source: '东方财富公开行情' }, 200, 60);
       if (p === '/api/sector-stocks') return json({ rows: await sectorStocks(q.get('code') || ''), source: '东方财富公开行情' }, 200, 60);
       if (p === '/api/lhb') return json({ ...(await cached(ctx, `lhb:${q.get('date') || 'latest'}`, 1800, () => lhb(q.get('date') || ''))), source: '东方财富龙虎榜公开数据' }, 200, 300);
       if (p === '/api/lhb-seats') return json({ ...(await lhbSeats(q.get('code') || '', q.get('date') || '')), source: '东方财富龙虎榜公开数据' }, 200, 300);
@@ -379,6 +397,10 @@ export default {
       if (p === '/api/polymarket') {
         try { return json({ rows: await cached(ctx, 'polymarket', 900, polymarket), source: 'Polymarket（国外源，不用节点可能不可用）' }, 200, 300); }
         catch { return json({ rows: [], error: 'Polymarket 暂时不可用（国外源）', source: 'Polymarket' }); }
+      }
+      if (p === '/api/discussion') {
+        try { return json({ rows: await cached(ctx, 'discussion', 900, discussion), source: 'Reddit 公开接口（国外源）' }, 200, 300); }
+        catch (e) { return json({ rows: [], error: '热议暂时不可用：' + String(e?.message || e) + '（Reddit/X 为国外源，不用节点通常打不开；X 无免费公开接口）', source: 'Reddit/X' }); }
       }
       if (p === '/api/cycle') return json({ ...(await cached(ctx, 'cycle', 3600, cycle)), updatedAt: nowISO() }, 200, 600);
       return json({ error: '接口不存在' }, 404);
