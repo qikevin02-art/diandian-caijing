@@ -24,11 +24,37 @@ const fmtYi = (v) => v == null ? '—' : Math.abs(v) >= 1e12 ? fmt(v / 1e12) + '
 const cls = (v) => v == null || v === 0 ? 'flat' : v > 0 ? 'up' : 'down';
 const pctTxt = (v) => v == null ? '—' : (v > 0 ? '+' : '') + fmt(v) + '%';
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => t.hidden = true, 2600); }
+const RULE_NOTE = '规则模型打分，仅供参考，不构成买卖建议';
+let lastFetchStaleAt = null; // 接口失败回退上次成功数据时的时间
 async function api(path) {
-  const r = await fetch(path);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `请求失败 ${r.status}`);
-  return j;
+  try {
+    const r = await fetch(path);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `请求失败 ${r.status}`);
+    lastFetchStaleAt = null;
+    try { // 缓存上次成功数据（限大小），接口失败时回退显示并标偏旧
+      const txt = JSON.stringify({ t: Date.now(), j });
+      if (txt.length < 300000) {
+        const cache = store.get('dd-api-cache', {});
+        cache[path] = txt;
+        const keys = Object.keys(cache);
+        if (keys.length > 40) keys.slice(0, keys.length - 40).forEach(k => delete cache[k]);
+        store.set('dd-api-cache', cache);
+      }
+    } catch {}
+    return j;
+  } catch (e) {
+    const hit = store.get('dd-api-cache', {})[path];
+    if (hit) {
+      try {
+        const { t, j } = JSON.parse(hit);
+        lastFetchStaleAt = t;
+        freshness(`数据偏旧 · 上次成功 ${new Date(t).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}`);
+        return { ...j, _stale: true, _staleAt: t };
+      } catch {}
+    }
+    throw e;
+  }
 }
 function freshness(text) { $('#freshness').textContent = text; }
 function tradingState() {
@@ -40,17 +66,24 @@ function tradingState() {
   return '开盘前';
 }
 function stamp(source) {
+  if (lastFetchStaleAt) { // 偏旧标记优先于当前时间，避免把旧数据装成新数据
+    freshness(`数据偏旧 · 上次成功 ${new Date(lastFetchStaleAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}`);
+    return;
+  }
   const t = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
   freshness(`${tradingState().replace(/（.*）/, '')} · 数据${t}`); // 来源在各页内容区标注，表头只留时间保持一行
 }
 
 // ---------- 导航与两步式 ----------
 const MAIN_TABS = [['watch', '自选K线'], ['decision', '决策看板'], ['news', '要闻'], ['market', '大盘'], ['sectors', '板块资金'], ['volume', '量能异动']];
-const MORE_TABS = [['lhb', '游资龙虎榜'], ['sentiment', '全球情绪'], ['cycle', '市场周期'], ['chan', '缠论分析'], ['strategy', '策略问股']];
+const MORE_TABS = [['lhb', '游资龙虎榜'], ['sentiment', '全球情绪'], ['cycle', '市场周期'], ['chan', '缠论分析']]; // 策略问股已收入决策看板，不再独立占导航
 const ALL_TABS = [...MAIN_TABS, ...MORE_TABS];
 let currentTab = store.get('dd-tab', 'watch');
+if (currentTab === 'strategy') { currentTab = 'decision'; decisionTab = 'strategy'; }
 if (!ALL_TABS.some(([k]) => k === currentTab)) currentTab = 'watch';
 let detailStack = []; // {title, render, scrollY}
+let decisionTab = 'reports';
+let chanPreset = null; // 从个股详情一键跳缠论时预置股票
 let listScroll = 0, highlightSecid = null;
 
 function renderNav() {
@@ -145,6 +178,14 @@ $('#settingsBtn').onclick = () => {
       <h3>添加到手机主屏幕</h3>
       <p class="meta">${isStandalone() ? '你正在以主屏幕 App 方式打开本站。' : '把本站添加到主屏幕后，桌面会出现「典典财经」图标，点开全屏打开，像 App 一样用。安卓：点下面按钮（浏览器支持时）或浏览器菜单 ⋮ →「添加到主屏幕 / 安装应用」；iPhone Safari：点「分享」→「添加到主屏幕」。行情数据仍需联网加载。'}</p>
       ${isStandalone() ? '' : '<button class="btn" id="installBtn2">添加到主屏幕</button>'}
+      <h3>两版同步码（与 Muse 版互导）</h3>
+      <p class="meta">把自选、分组、持仓、提醒和涨跌颜色打包成一段同步码，可粘贴到 Muse 版导入，反之亦然。不含任何 Key 或 Webhook 地址。</p>
+      <textarea id="syncExport" readonly placeholder="点「生成同步码」"></textarea>
+      <p class="row" style="flex-wrap:wrap"><button class="btn" id="syncGen">生成同步码</button>
+      <button class="btn ghost" id="syncCopy">复制同步码</button></p>
+      <textarea id="syncImport" placeholder="粘贴另一版生成的同步码（DDCAIJING-SYNC-V1: 开头）"></textarea>
+      <p><button class="btn" id="syncPreview">预览导入</button></p>
+      <div id="syncPreviewBox"></div>
     </div>`;
     const rerender = () => { saveAll(); document.body.classList.toggle('red-down', !settings.redUp); $('#settingsBtn').click(); };
     body.querySelector('#redUp').onclick = () => { settings.redUp = true; rerender(); };
@@ -157,6 +198,7 @@ $('#settingsBtn').onclick = () => {
     };
     const ib = body.querySelector('#installBtn2');
     if (ib) ib.onclick = promptInstall;
+    bindSyncCode(body);
   });
 };
 
@@ -169,6 +211,7 @@ async function pageWatch(app) {
     <div class="spread"><h2>自选K线</h2><button class="btn small" id="addBtn">＋ 添加商品</button></div>
     <div class="chips"><button class="chip" id="alertCenter">提醒中心${unread ? `（${unread}条未读）<span class="red-dot"></span>` : ''}</button>
       <button class="chip" id="importBtn">批量导入</button>
+      <button class="chip" id="syncBtn">两版同步码</button>
       ${[['default', '默认排序'], ['pct', '按涨跌幅'], ['price', '按现价'], ['amount', '按成交额']].map(([k, l]) =>
         `<button class="chip ${watchSort === k ? 'active' : ''}" data-wsort="${k}">${l}</button>`).join('')}</div>
     <p class="sub">点股票看K线 · 共 ${watch.length} 只 · 自选保存在本浏览器</p>
@@ -196,6 +239,7 @@ async function pageWatch(app) {
     if (g && !groups.includes(g)) { groups.push(g); saveAll(); pageWatch(app); }
   };
   app.querySelector('#alertCenter').onclick = () => openDetail('自选', alertCenter);
+  app.querySelector('#syncBtn').onclick = () => $('#settingsBtn').click();
   app.querySelector('#importBtn').onclick = () => {
     const box = app.querySelector('#importBox');
     box.innerHTML = box.innerHTML ? '' : `<div class="card"><h3>批量导入自选</h3>
@@ -311,7 +355,9 @@ function alertCenter(body, markRead = true) {
   if (markRead) { alertLog.forEach(a => a.read = true); saveAll(); renderNav(); }
   const unread = alertLog.filter(a => !a.read).length;
   body.innerHTML = `<div class="spread"><h2>提醒中心${unread ? `<span class="red-dot"></span>` : ''}</h2>
-    <button class="btn small" id="checkNow">立即检查</button></div>
+    <span class="row"><button class="btn small ghost" id="testAlert">发一条测试提醒</button>
+    <button class="btn small" id="checkNow">立即检查</button></span></div>
+  <div id="testAlertResult"></div>
   <p class="sub">页面打开时每5分钟自动检查 · 站内提醒${unread ? ` · ${unread}条未读` : ''}</p>
   <div class="card"><h3>我的提醒</h3>${alerts.length ? alerts.map(a => `<div class="kv"><span>${esc(a.name)} ${ALERT_TYPES[a.type] || a.type} ${a.value ?? ''} ${a.repeat === 'repeat' ? '· 重复' : ''} ${a.enabled ? '' : '（已停用）'}</span>
     <span><button class="chip small" data-edit="${a.id}">编辑</button> <button class="chip small" data-toggle="${a.id}">${a.enabled ? '停用' : '启用'}</button> <button class="chip small" data-del="${a.id}">删除</button></span></div>`).join('') : '<p class="meta">还没有提醒，在自选列表点「提醒」添加。</p>'}</div>
@@ -326,6 +372,24 @@ function alertCenter(body, markRead = true) {
       toast(fired ? `检查完成，新触发 ${fired} 条提醒` : '检查完成，暂无新触发');
     } catch (err) { toast('检查失败：' + err.message); }
     alertCenter(body, false); // 新触发保持未读，红点可见
+  };
+  body.querySelector('#testAlert').onclick = async (e) => {
+    e.target.disabled = true;
+    const time = new Date().toLocaleString('zh-CN', { hour12: false });
+    const text = `【测试提醒】提醒通道正常，这是你手动发送的测试（${time}）`;
+    alertLog.push({ text, time, read: false }); saveAll(); renderNav();
+    toast(text);
+    if (window.Notification?.permission === 'granted') new Notification('典典财经测试提醒', { body: text });
+    const box = body.querySelector('#testAlertResult');
+    const cfg = store.get('dd-push', {});
+    if (!cfg.url) {
+      box.innerHTML = '<p class="meta">✓ 站内测试记录已生成（见下方触发记录，未读红点已亮）。未配置 Webhook，未发手机推送；在决策看板「推送」里配置后可真发。</p>';
+    } else {
+      box.innerHTML = '<p class="meta">站内记录已生成，正在发 Webhook…</p>';
+      try { await sendPush('典典财经测试提醒', text); box.innerHTML = '<p>✓ 站内记录已生成，Webhook 推送成功（对方已确认接收）。</p>'; }
+      catch (err) { box.innerHTML = `<p class="down">站内记录已生成；Webhook 推送失败：${esc(err.message)}</p>`; }
+    }
+    e.target.disabled = false;
   };
   const mar = body.querySelector('#markAllRead');
   if (mar) mar.onclick = () => alertCenter(body, true);
@@ -611,7 +675,9 @@ async function stockDetail(body, stock) {
   body.innerHTML = `
     <div class="card">
       <div class="spread"><div><span class="name" style="font-size:22px">${esc(name)}</span> <span class="code">${esc(stock.code)}${r.industry ? ' · ' + esc(r.industry) : ''}</span></div>
-      <span><button class="chip" id="refreshQuote">刷新</button>
+      <span><button class="chip blue" id="analyzeThis">分析这只</button>
+      <button class="chip" id="toChan">缠论</button>
+      <button class="chip" id="refreshQuote">刷新</button>
       <button class="chip ${inWatch ? 'active' : ''}" id="toggleWatch">${inWatch ? '★ 已自选' : '☆ 加自选'}</button></span></div>
       <div class="row" style="align-items:baseline;gap:16px;margin-top:8px">
         <span class="big-price ${cls(r.pct)}">${fmt(r.price)}</span>
@@ -633,6 +699,8 @@ async function stockDetail(body, stock) {
     <div id="chartArea"></div>
     <div class="card" id="chipCard"><h3>筹码分布（估算）</h3><div id="chipBody" class="meta">计算中…</div></div>`;
   body.querySelector('#refreshQuote').onclick = () => stockDetail(body, stock);
+  body.querySelector('#analyzeThis').onclick = () => openDetail(name, (d) => analysisDetail(d, { secid: stock.secid, code: stock.code, name }));
+  body.querySelector('#toChan').onclick = () => { chanPreset = { secid: stock.secid, code: stock.code, name }; go('chan'); };
   body.querySelector('#toggleWatch').onclick = (e) => {
     if (watch.some(w => w.secid === stock.secid)) watch = watch.filter(w => w.secid !== stock.secid);
     else watch.push({ secid: stock.secid, code: stock.code, name, group: '观察' });
@@ -644,8 +712,12 @@ async function stockDetail(body, stock) {
     clearTimeout(tvTimer);
     body.querySelectorAll('#modeChips [data-mode]').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
     if (mode === 'tv') {
-      area.innerHTML = `<div id="tvWarn"></div><div class="chart-box"><div id="tvBox" style="height:480px"></div></div>
-        <p class="meta">TradingView 图表（中文界面）。不用节点可能加载不出来，12秒未加载会提示一键切本站K线。</p>`;
+      area.innerHTML = `<div class="card" style="padding:10px 14px"><strong>TradingView 需境外网络</strong>
+        <span class="meta">不用节点时多半打不开（白屏/转圈）。本站K线走国内数据，不用节点可直接看。</span>
+        <button class="btn small" id="tvToLocalNow">一键切本站K线</button></div>
+        <div id="tvWarn"></div><div class="chart-box"><div id="tvBox" style="height:480px"></div></div>
+        <p class="meta">TradingView 图表（中文界面）。</p>`;
+      area.querySelector('#tvToLocalNow').onclick = () => { mode = 'local'; settings.chart = 'local'; saveAll(); renderMode(); };
       const sym = tvSymbol(stock.secid, stock.code);
       const iframe = document.createElement('iframe');
       iframe.style.cssText = 'width:100%;height:100%;border:0';
@@ -723,7 +795,17 @@ function renderLocalChart(area, stock, initialBars) {
     handle?.destroy(); subChart?.remove();
     const el = area.querySelector('#chartEl');
     el.innerHTML = '';
-    if (!bars.length) { el.innerHTML = '<div class="empty">暂无K线数据</div>'; return; }
+    if (!bars.length) {
+      el.innerHTML = `<div class="empty">本站K线数据暂时取不到（已自动重试国内数据源）。<br><br>
+        <button class="btn" id="klineRetry">重新加载K线</button></div>`;
+      el.querySelector('#klineRetry').onclick = async (e) => {
+        e.target.disabled = true; e.target.textContent = '加载中…';
+        try { bars = (await api(`/api/kline?secid=${stock.secid}&klt=${klt}&limit=${klt === '1' ? 480 : 600}`)).bars; }
+        catch (err) { toast('K线加载失败：' + err.message); bars = []; }
+        draw();
+      };
+      return;
+    }
     handle = mountChart(el, bars, { ma: [...maOn], readout: area.querySelector('#readout'), intraday: ['1', '5', '30'].includes(klt) });
     const note = area.querySelector('#periodNote');
     if (note) note.textContent = klt === '1' ? '分时为1分钟K线（东方财富数据）· 单指快滑 · 长按锁定十字光标' : '本站K线 · 东方财富数据 · 单指快滑看历史 · 长按锁定十字光标 · 双指缩放';
@@ -859,7 +941,8 @@ function expertsHTML(experts) {
     <p class="meta">六专家：${bull} 偏多 · ${bear} 偏空 · ${experts.length - bull - bear} 中性（规则化计算，基于真实指标）</p>
     ${experts.map(e => `<div class="expert"><div class="spread"><strong>${esc(e.name)}</strong>
       <span class="${e.stance === '偏多' ? 'up' : e.stance === '偏空' ? 'down' : 'flat'}"><strong>${e.stance}</strong> · ${e.score}分</span></div>
-      <p style="margin:4px 0 0">${esc(e.text)}</p></div>`).join('')}`;
+      <p style="margin:4px 0 0">${esc(e.text)}</p></div>`).join('')}
+    <p class="meta">${RULE_NOTE}。数据来源：东方财富公开行情。</p>`;
 }
 // 问AI：有 Key 走用户自己的 OpenAI 兼容接口，无 Key 规则解读（如实标注）
 async function askAI(question, context, ruleAnswer) {
@@ -935,16 +1018,17 @@ function reviewSummaryText(rv) {
     + `领涨：${rv.leaders.map(s => s.name + ' ' + pctTxt(s.pct)).join('、') || '暂无'}；领跌：${rv.laggards.map(s => s.name + ' ' + pctTxt(s.pct)).join('、') || '暂无'}。\n${rv.sentence}\n来源：东方财富公开行情，不构成投资建议。`;
 }
 
-let decisionTab = 'reports';
 async function pageDecision(app) {
   app.innerHTML = `<div class="page"><h2>决策看板</h2><p class="sub">每日收盘后可手动生成 · 报告保存在本浏览器（独立站无服务器定时生成/推送）</p>
-    <div class="chips">${[['reports', '决策报告'], ['review', '大盘复盘'], ['holdings', '持仓'], ['backtest', '回测'], ['push', '推送']].map(([k, l]) =>
+    <div class="chips">${[['reports', '决策报告'], ['strategy', '策略问股'], ['review', '大盘复盘'], ['holdings', '持仓'], ['backtest', '回测'], ['push', '推送']].map(([k, l]) =>
       `<button class="chip ${k === decisionTab ? 'active' : ''}" data-dt="${k}">${l}</button>`).join('')}</div>
     <div id="decisionBody"><div class="empty">加载中…</div></div></div>`;
   app.querySelectorAll('[data-dt]').forEach(b => b.onclick = () => { decisionTab = b.dataset.dt; pageDecision(app); });
   const body = app.querySelector('#decisionBody');
 
-  if (decisionTab === 'reports') {
+  if (decisionTab === 'strategy') {
+    await pageStrategy(body, true);
+  } else if (decisionTab === 'reports') {
     // 历史按生成批次保留最近7批；旧版单批数据自动迁移
     let batches = store.get('dd-report-batches', []);
     if (!batches.length) {
@@ -970,7 +1054,7 @@ async function pageDecision(app) {
         const r = reports[+b.dataset.report];
         openDetail('决策看板', async (d) => {
           const llm = store.get('dd-llm', {});
-          d.innerHTML = `<h2>${esc(r.name)} 决策报告</h2><p class="sub">${esc(r.date)} · 数据东方财富 · 规则化分析，不构成投资建议</p>
+          d.innerHTML = `<h2>${esc(r.name)} 决策报告</h2><p class="sub">${esc(r.date)} · 数据来源：东方财富公开行情 · ${RULE_NOTE}</p>
           <div class="card"><div class="spread"><span class="score-big">${r.score}</span><span><strong>${esc(r.trend)}</strong><br>${esc(r.conclusion)}</span></div>
             <div class="kv"><span>参考买入区</span><strong>${r.buy} 附近</strong></div>
             <div class="kv"><span>止损参考</span><strong>${r.stop}</strong></div>
@@ -979,19 +1063,27 @@ async function pageDecision(app) {
             <h3>风险警报</h3>${r.risks.map(x => `<p>· ${esc(x)}</p>`).join('')}
             <h3>操作检查清单</h3>${r.checklist.map(x => `<p>☐ ${esc(x)}</p>`).join('')}</div>
           <div class="card"><h3>六专家观点</h3><div id="expertsBox"><p class="meta">计算中…</p></div></div>
+          <div class="card"><h3>21种策略评分</h3><div id="stratBox"><p class="meta">计算中…</p></div>
+            <p class="meta">${RULE_NOTE}。数据日期 ${esc(r.date)}，来源：东方财富公开行情。</p></div>
           <div class="card"><h3>问AI</h3>${askBoxHTML(llm)}</div>
-          <p><button class="btn" id="toKline">看K线</button> <button class="btn ghost" id="toStrategy">策略问股</button></p>`;
+          <p class="row" style="flex-wrap:wrap"><button class="btn" id="toKline">看K线</button>
+          <button class="btn ghost" id="toChan2">缠论分析</button>
+          <button class="btn ghost" id="toStrategy">策略问股</button></p>`;
           d.querySelector('#toKline').onclick = () => openDetail('决策报告', (b2) => stockDetail(b2, r));
-          d.querySelector('#toStrategy').onclick = () => go('strategy');
+          d.querySelector('#toChan2').onclick = () => { chanPreset = { secid: r.secid, code: r.code, name: r.name }; go('chan'); };
+          d.querySelector('#toStrategy').onclick = () => { decisionTab = 'strategy'; go('decision'); };
           let experts = r.experts || [];
-          if (!experts.length) {
-            try {
-              const [k, q] = await Promise.all([api(`/api/kline?secid=${r.secid}&klt=101&limit=250`), api('/api/quote?secids=' + r.secid)]);
-              experts = expertViews(k.bars, q.rows[0] || {});
-            } catch { experts = []; }
-          }
+          let stratBars = null, stratQuote = {};
+          try {
+            const [k, q] = await Promise.all([api(`/api/kline?secid=${r.secid}&klt=101&limit=300`), api('/api/quote?secids=' + r.secid)]);
+            stratBars = k.bars; stratQuote = q.rows[0] || {};
+            if (!experts.length) experts = expertViews(k.bars, stratQuote);
+          } catch { /* 取不到则如实显示暂无，不编造 */ }
           const box = d.querySelector('#expertsBox');
           if (box) box.innerHTML = expertsHTML(experts);
+          const sbox = d.querySelector('#stratBox');
+          if (sbox) sbox.innerHTML = stratBars?.length ? strategyScoresHTML(stratBars, stratQuote)
+            : '<p class="meta">策略评分数据暂时取不到，请稍后重试。</p>';
           bindAskBox(d, {
             context: `${r.name}(${r.code}) 决策报告：评分${r.score} ${r.trend}，${r.conclusion}。参考买入${r.buy}，止损${r.stop}，目标${r.target}，数据日期${r.date}。依据：${r.reasons.join('；')}。风险：${r.risks.join('；')}。`,
             ruleAnswerFor: (question) => question.includes('风险') ? r.risks.join('；')
@@ -1705,7 +1797,9 @@ async function pageChan(app) {
     <div class="search-wrap"><input id="chanInput" placeholder="搜股票：600519 / 茅台 / NVDA" autocomplete="off">
     <div class="suggest" id="chanSuggest" hidden></div></div><div id="chanBody"></div></div>`;
   const input = app.querySelector('#chanInput');
-  let timer, current = null, chanKlt = '101';
+  let timer, current = chanPreset, chanKlt = '101';
+  chanPreset = null;
+  if (current) input.value = `${current.name} ${current.code}`;
   const PERIODS = [['101', '日K'], ['102', '周K'], ['30', '30分钟']];
   const renderChan = async () => {
     const s = current;
@@ -1737,6 +1831,7 @@ async function pageChan(app) {
       body.innerHTML = `<div class="card empty">缠论计算失败：${esc(e.message)}</div>`;
     }
   };
+  if (current) renderChan();
   input.oninput = () => {
     clearTimeout(timer);
     timer = setTimeout(async () => {
@@ -1751,6 +1846,166 @@ async function pageChan(app) {
         renderChan();
       });
     }, 180);
+  };
+}
+
+function strategyScoresHTML(bars, quote = {}) {
+  const scores = strategyScores(bars, quote);
+  const avg = Math.round(scores.reduce((a, x) => a + x, 0) / scores.length);
+  const bull = scores.filter(x => x >= 60).length, bear = scores.filter(x => x <= 40).length;
+  return `<p>综合 <strong>${avg} 分</strong> · ${bull} 个策略偏多 · ${bear} 个偏空</p>`
+    + STRATEGIES.map((name, i) => `<div class="kv"><span>${name}</span><span style="display:flex;align-items:center;gap:8px">
+      <span class="bar" style="width:90px"><i style="width:${scores[i]}%;background:${scores[i] >= 60 ? 'var(--up)' : scores[i] <= 40 ? 'var(--down)' : '#f59e0b'}"></i></span>
+      <strong>${scores[i]}</strong></span></div>`).join('');
+}
+// K线详情「分析这只」：直达该股决策报告式分析（六专家/21策略/问AI/缠论）
+async function analysisDetail(body, stock) {
+  body.innerHTML = '<div class="empty">生成分析中…</div>';
+  try {
+    const [k, q] = await Promise.all([api(`/api/kline?secid=${stock.secid}&klt=101&limit=300`), api('/api/quote?secids=' + stock.secid)]);
+    const quote = q.rows[0] || {};
+    const a = analyzeBars(k.bars, quote);
+    if (!a) { body.innerHTML = '<div class="card empty">历史行情不足，暂时无法分析。K线仍可正常看。</div>'; return; }
+    const llm = store.get('dd-llm', {});
+    body.innerHTML = `<h2>${esc(stock.name)} 决策分析</h2>
+      <p class="sub">${esc(a.date)} · 数据来源：东方财富公开行情 · ${RULE_NOTE}</p>
+      <div class="card"><div class="spread"><span class="score-big">${a.score}</span><span><strong>${esc(a.trend)}</strong><br>${esc(a.conclusion)}</span></div>
+        <div class="kv"><span>参考买入区</span><strong>${a.buy} 附近</strong></div>
+        <div class="kv"><span>止损参考</span><strong>${a.stop}</strong></div>
+        <div class="kv"><span>目标参考（20日高点）</span><strong>${a.target}</strong></div></div>
+      <div class="card"><h3>依据</h3>${a.reasons.map(x => `<p>· ${esc(x)}</p>`).join('') || '<p>· 暂无</p>'}
+        <h3>风险警报</h3>${a.risks.map(x => `<p>· ${esc(x)}</p>`).join('')}
+        <h3>操作检查清单</h3>${a.checklist.map(x => `<p>☐ ${esc(x)}</p>`).join('')}</div>
+      <div class="card"><h3>六专家观点</h3>${expertsHTML(expertViews(k.bars, quote))}</div>
+      <div class="card"><h3>21种策略评分</h3>${strategyScoresHTML(k.bars, quote)}
+        <p class="meta">${RULE_NOTE}。数据日期 ${esc(a.date)}，来源：东方财富公开行情。</p></div>
+      <div class="card"><h3>问AI</h3>${askBoxHTML(llm)}</div>
+      <p class="row" style="flex-wrap:wrap"><button class="btn" id="anKline">看K线</button>
+      <button class="btn ghost" id="anChan">缠论分析</button></p>`;
+    body.querySelector('#anKline').onclick = () => openDetail('决策分析', (b2) => stockDetail(b2, stock));
+    body.querySelector('#anChan').onclick = () => { chanPreset = stock; go('chan'); };
+    bindAskBox(body, {
+      context: `${stock.name}(${stock.code}) 评分${a.score} ${a.trend}，${a.conclusion}。参考买入${a.buy}，止损${a.stop}，目标${a.target}，数据日期${a.date}。`,
+      ruleAnswerFor: (question) => question.includes('风险') ? a.risks.join('；')
+        : question.includes('支撑') ? `支撑/止损参考 ${a.stop}，压力/目标参考 ${a.target}（近20日高低点）。`
+        : `综合评分 ${a.score}，${a.conclusion}。参考买入区 ${a.buy} 附近，止损 ${a.stop}，请结合仓位与大盘判断。`,
+    });
+  } catch (e) {
+    body.innerHTML = `<div class="card empty">分析失败：${esc(e.message)}<br><br><button class="btn" id="anRetry">重试</button></div>`;
+    body.querySelector('#anRetry').onclick = () => analysisDetail(body, stock);
+  }
+}
+
+// ---------- 两版同步码（与 Muse 版互导） ----------
+const SYNC_PREFIX = 'DDCAIJING-SYNC-V1:';
+const b64urlEncode = (obj) => btoa(unescape(encodeURIComponent(JSON.stringify(obj))))
+  .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+const b64urlDecode = (txt) => JSON.parse(decodeURIComponent(escape(atob(
+  txt.replaceAll('-', '+').replaceAll('_', '/').padEnd(Math.ceil(txt.length / 4) * 4, '=')))));
+function marketOf(secid) {
+  const m = String(secid || '').split('.')[0];
+  return m === '116' ? '港股' : ['105', '106', '107'].includes(m) ? '美股' : 'A股';
+}
+function buildSyncCode() {
+  return SYNC_PREFIX + b64urlEncode({
+    v: 1, exportedAt: new Date().toISOString(),
+    watchlist: watch.map(w => ({ code: w.code, name: w.name, market: marketOf(w.secid), group: w.group || '观察' })),
+    groups: [...groups],
+    holdings: holdings.map(h => ({ code: h.code, name: h.name, cost: h.cost, shares: h.shares })),
+    alerts: alerts.map(a => ({ code: a.code, name: a.name, type: a.type, condition: a.type,
+      value: a.value ?? null, repeat: a.repeat === 'repeat', enabled: !!a.enabled })),
+    settings: { colorMode: settings.redUp ? 'redUp' : 'greenUp' },
+  });
+}
+async function resolveSecid(code, market) {
+  const c = String(code || '').trim();
+  try {
+    const { rows } = await api('/api/search?q=' + encodeURIComponent(c));
+    const hit = rows.find(r => r.code.toUpperCase() === c.toUpperCase()
+      && (market !== '港股' || r.secid.startsWith('116.'))
+      && (market !== '美股' || ['105', '106', '107'].includes(r.secid.split('.')[0])));
+    if (hit) return hit;
+  } catch {}
+  if (/^\d{6}$/.test(c)) return { secid: (/^[69]/.test(c) ? '1.' : '0.') + c, code: c };
+  if (/^\d{4,5}$/.test(c)) return { secid: '116.' + c.padStart(5, '0'), code: c.padStart(5, '0') };
+  return { secid: '105.' + c.toUpperCase(), code: c.toUpperCase() };
+}
+function bindSyncCode(body) {
+  const out = body.querySelector('#syncExport'), inp = body.querySelector('#syncImport');
+  const box = body.querySelector('#syncPreviewBox');
+  if (!out) return;
+  body.querySelector('#syncGen').onclick = () => { out.value = buildSyncCode(); out.select(); toast('同步码已生成，复制后粘贴到另一版导入'); };
+  body.querySelector('#syncCopy').onclick = async () => {
+    if (!out.value) out.value = buildSyncCode();
+    try { await navigator.clipboard.writeText(out.value); toast('同步码已复制'); }
+    catch { out.select(); toast('自动复制失败，请长按全选手动复制'); }
+  };
+  body.querySelector('#syncPreview').onclick = async () => {
+    const raw = inp.value.trim();
+    box.innerHTML = '<p class="meta">解析中…</p>';
+    let data;
+    try {
+      if (!raw.startsWith(SYNC_PREFIX)) throw new Error('不是同步码：应以 DDCAIJING-SYNC-V1: 开头');
+      data = b64urlDecode(raw.slice(SYNC_PREFIX.length));
+      if (data.v !== 1) throw new Error('同步码版本不支持');
+    } catch (e) { box.innerHTML = `<p class="down">✗ ${esc(e.message)}</p>`; return; }
+    const inWatch = Array.isArray(data.watchlist) ? data.watchlist : [];
+    const inGroups = Array.isArray(data.groups) ? data.groups : [];
+    const inHoldings = Array.isArray(data.holdings) ? data.holdings : [];
+    const inAlerts = Array.isArray(data.alerts) ? data.alerts : [];
+    const resolved = [];
+    for (const w of inWatch) resolved.push({ ...w, ...(await resolveSecid(w.code, w.market)) });
+    const newWatch = resolved.filter(w => !watch.some(x => x.secid === w.secid));
+    const holdConflicts = inHoldings.filter(h => holdings.some(x => x.code === h.code
+      && (Number(x.cost) !== Number(h.cost) || Number(x.shares) !== Number(h.shares))));
+    const alertConflicts = inAlerts.filter(a => alerts.some(x => x.code === a.code
+      && x.type === (a.type || a.condition) && Number(x.value ?? NaN) !== Number(a.value ?? NaN)));
+    box.innerHTML = `<div class="card"><h3>导入预览</h3>
+      <p class="meta">导出时间 ${esc(data.exportedAt || '未知')} · 自选 ${inWatch.length} 只（新增 ${newWatch.length}，已有 ${inWatch.length - newWatch.length} 并集保留）
+      · 分组 ${inGroups.length} 个 · 持仓 ${inHoldings.length} 条 · 提醒 ${inAlerts.length} 条
+      · 涨跌颜色 ${data.settings?.colorMode === 'redUp' ? '红涨绿跌' : data.settings?.colorMode === 'greenUp' ? '绿涨红跌' : '未带'}</p>
+      ${newWatch.length ? `<p>将新增自选：${newWatch.map(w => esc(w.name || w.code)).join('、')}</p>` : ''}
+      ${holdConflicts.length ? `<p class="down">⚠ 持仓冲突 ${holdConflicts.length} 条（${holdConflicts.map(h => esc(h.name || h.code)).join('、')}）：本地成本/股数与同步码不同。</p>` : ''}
+      ${alertConflicts.length ? `<p class="down">⚠ 提醒冲突 ${alertConflicts.length} 条（${alertConflicts.map(a => esc(a.name || a.code)).join('、')}）：同股票同类型但数值不同。</p>` : ''}
+      ${(holdConflicts.length || alertConflicts.length) ? '<label class="meta"><input type="checkbox" id="syncOverwrite" style="width:auto"> 冲突时用同步码覆盖本地（不勾则保留本地）</label>' : ''}
+      <p><button class="btn" id="syncConfirm">确认导入</button></p></div>`;
+    box.querySelector('#syncConfirm').onclick = async () => {
+      const overwrite = box.querySelector('#syncOverwrite')?.checked;
+      for (const g of inGroups) if (g && !groups.includes(g)) groups.push(g);
+      for (const w of resolved) {
+        if (!watch.some(x => x.secid === w.secid))
+          watch.push({ secid: w.secid, code: w.code, name: w.name || w.code, group: w.group || '观察' });
+        if (w.group && !groups.includes(w.group)) groups.push(w.group);
+      }
+      for (const h of inHoldings) {
+        const local = holdings.find(x => x.code === h.code);
+        if (!local) {
+          const r = await resolveSecid(h.code, h.market);
+          holdings.push({ secid: r.secid, code: h.code, name: h.name || h.code, cost: Number(h.cost), shares: Number(h.shares) });
+        } else if (overwrite) { local.cost = Number(h.cost); local.shares = Number(h.shares); }
+      }
+      for (const a of inAlerts) {
+        const type = a.type || a.condition;
+        const dup = alerts.find(x => x.code === a.code && x.type === type && Number(x.value ?? NaN) === Number(a.value ?? NaN));
+        if (dup) continue;
+        const conflict = alerts.find(x => x.code === a.code && x.type === type);
+        if (conflict && !overwrite) continue;
+        const r = conflict || await resolveSecid(a.code, a.market);
+        const rec = { id: Date.now() + Math.random(), secid: r.secid, code: a.code, name: a.name || a.code,
+          type, value: a.value ?? null,
+          repeat: (a.repeat === true || a.repeat === 'repeat') ? 'repeat' : 'once',
+          enabled: a.enabled !== false, lastFired: 0 };
+        if (conflict && overwrite) Object.assign(conflict, rec, { id: conflict.id });
+        else alerts.push(rec);
+      }
+      if (data.settings?.colorMode === 'redUp' || data.settings?.colorMode === 'greenUp') {
+        settings.redUp = data.settings.colorMode === 'redUp';
+        document.body.classList.toggle('red-down', !settings.redUp);
+      }
+      saveAll(); renderNav();
+      box.innerHTML = `<p>✓ 导入完成：自选共 ${watch.length} 只、持仓 ${holdings.length} 条、提醒 ${alerts.length} 条。回自选K线即可看到。</p>`;
+      toast('同步码导入完成');
+    };
   };
 }
 
@@ -1777,10 +2032,10 @@ function strategyScores(bars, quote = {}) {
     s(quote.pe > 0 && quote.pe < 15, 74, 44), 52, s((quote.volRatio || 1) > 1.5, 70, 48), 54,
   ].map(v => Math.max(5, Math.min(95, Math.round(v))));
 }
-async function pageStrategy(app) {
+async function pageStrategy(app, embedded = false) {
   const llm = store.get('dd-llm', {});
-  app.innerHTML = `<div class="page"><h2>策略问股</h2>
-    <p class="sub">21种策略评分 + 六专家观点 + 规则化解读${llm.key ? ' · 已配置 AI 接口可对话' : ' · 未配置 AI 接口时为规则解读，不假装 AI'}</p>
+  app.innerHTML = `<div class="page">${embedded ? '' : '<h2>策略问股</h2>'}
+    <p class="sub">21种策略评分 + 六专家观点 + 规则化解读${llm.key ? ' · 已配置 AI 接口可对话' : ' · 未配置 AI 接口时为规则解读，不假装 AI'} · ${RULE_NOTE}</p>
     <div class="search-wrap"><input id="stratInput" placeholder="搜股票：600519 / 茅台 / NVDA" autocomplete="off">
     <div class="suggest" id="stratSuggest" hidden></div></div><div id="stratBody"></div></div>`;
   const input = app.querySelector('#stratInput');
@@ -1810,7 +2065,7 @@ async function pageStrategy(app) {
           body.innerHTML = `<div class="card"><div class="spread"><h3 style="margin:0">${esc(s.name)} ${esc(s.code)}</h3>
             <span class="price">${avg} 分</span></div>
             <p>${bull} 个策略偏多 · ${bear} 个偏空 · 综合${avg >= 60 ? '偏强' : avg >= 45 ? '中性' : '偏弱'}。${esc(a?.conclusion || '')}</p>
-            <p class="meta">现价 ${fmt(quote.price)} ${pctTxt(quote.pct)} · 参考买入 ${a?.buy} · 止损 ${a?.stop} · 目标 ${a?.target} · 数据 ${esc(a?.date || '')} 东方财富 · 不构成投资建议</p>
+            <p class="meta">现价 ${fmt(quote.price)} ${pctTxt(quote.pct)} · 参考买入 ${a?.buy} · 止损 ${a?.stop} · 目标 ${a?.target} · 数据日期 ${esc(a?.date || '')} · 来源：东方财富公开行情 · ${RULE_NOTE}</p>
             ${STRATEGIES.map((name, i) => `<div class="kv"><span>${name}</span><span style="display:flex;align-items:center;gap:8px">
               <span class="bar" style="width:90px"><i style="width:${scores[i]}%;background:${scores[i] >= 60 ? 'var(--up)' : scores[i] <= 40 ? 'var(--down)' : '#f59e0b'}"></i></span>
               <strong>${scores[i]}</strong></span></div>`).join('')}</div>

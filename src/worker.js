@@ -94,18 +94,31 @@ async function search(q) {
 async function kline(secid, klt = '101', limit = 600) {
   const days = klt === '101' ? Math.ceil(limit * 1.6) : klt === '102' ? limit * 8 : klt === '103' ? limit * 32 : klt === '1' ? 7 : 30;
   const beg = ymd(beijingDate(-days));
-  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&beg=${beg}&end=20500101`;
+  const path = `/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&beg=${beg}&end=20500101`;
+  // 多主机竞速：裸域名 push2his 实测不稳定（无节点时本站K线打不开的根因之一），
+  // 编号主机与裸域名同时竞速，任一返回有效K线即采用，全部失败再整轮重试一次。
+  const hosts = ['1.push2his.eastmoney.com', '82.push2his.eastmoney.com', '48.push2his.eastmoney.com', 'push2his.eastmoney.com'];
   let j, lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try { j = await fetchJSON(url, { timeout: 12000 }); if (j?.data?.klines?.length) break; } catch (e) { lastErr = e; }
+  for (let attempt = 0; attempt < 2 && !j?.data?.klines?.length; attempt++) {
+    try {
+      j = await Promise.any(hosts.map(async (h) => {
+        const r = await fetchJSON(`https://${h}${path}`, { timeout: 10000 });
+        if (!r?.data?.klines?.length) throw new Error('empty');
+        return r;
+      }));
+    } catch (e) { lastErr = e; }
   }
-  if (!j?.data?.klines?.length && lastErr) throw lastErr;
+  if (!j?.data?.klines?.length && lastErr) throw new Error('K线数据接口暂时无响应（国内数据源重试后仍失败），请稍后再试');
   const d = j?.data;
   if (!d?.klines?.length) throw new Error('暂无K线数据');
-  const bars = d.klines.slice(-limit).map(s => {
+  const seen = new Map();
+  for (const s of d.klines.slice(-limit)) {
     const p = s.split(',');
-    return { time: p[0], open: +p[1], close: +p[2], high: +p[3], low: +p[4], volume: +p[5], amount: +p[6], pct: +p[8], turnover: +p[10] };
-  }).filter(b => b.close > 0);
+    // 分时首根 close 可能为 0（开盘分钟数据未齐），用 open 兜底，避免整图被过滤成空
+    const bar = { time: p[0], open: +p[1], close: +p[2] || +p[1], high: +p[3] || +p[1], low: +p[4] || +p[1], volume: +p[5], amount: +p[6], pct: +p[8], turnover: +p[10] };
+    if (bar.close > 0) seen.set(bar.time, bar); // 同时间去重，图表库要求时间严格递增
+  }
+  const bars = [...seen.values()];
   return { code: d.code, name: d.name, bars };
 }
 
