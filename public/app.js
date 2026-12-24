@@ -7,15 +7,17 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
-let settings = store.get('dd-settings', { redUp: false, chart: 'local' });
-let watch = store.get('dd-watch', [
+const asObj = (v, d) => v && typeof v === 'object' && !Array.isArray(v) ? v : d;
+const asArr = (v, d = []) => Array.isArray(v) ? v : d;
+let settings = { redUp: false, chart: 'local', ...asObj(store.get('dd-settings', {}), {}) };
+let watch = asArr(store.get('dd-watch', null), [
   { secid: '0.002031', code: '002031', name: '巨轮智能', group: '观察' },
   { secid: '1.600519', code: '600519', name: '贵州茅台', group: '观察' },
-]);
-let groups = store.get('dd-groups', ['持仓', '观察', '短线']);
-let holdings = store.get('dd-holdings', []);
-let alerts = store.get('dd-alerts', []);
-let alertLog = store.get('dd-alert-log', []);
+]).filter(w => w && w.secid && w.code);
+let groups = asArr(store.get('dd-groups', null), ['持仓', '观察', '短线']).filter(g => typeof g === 'string' && g); if (!groups.length) groups = ['持仓', '观察', '短线'];
+let holdings = asArr(store.get('dd-holdings', []));
+let alerts = asArr(store.get('dd-alerts', []));
+let alertLog = asArr(store.get('dd-alert-log', []));
 const saveAll = () => { store.set('dd-settings', settings); store.set('dd-watch', watch); store.set('dd-groups', groups); store.set('dd-holdings', holdings); store.set('dd-alerts', alerts); store.set('dd-alert-log', alertLog); };
 document.body.classList.toggle('red-down', !settings.redUp);
 
@@ -28,7 +30,12 @@ const RULE_NOTE = '规则模型打分，仅供参考，不构成买卖建议';
 let lastFetchStaleAt = null; // 接口失败回退上次成功数据时的时间
 async function api(path) {
   try {
-    const r = await fetch(path);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    let r;
+    try { r = await fetch(path, { signal: ctrl.signal }); }
+    catch (e) { throw new Error(e.name === 'AbortError' ? '接口响应超时（10秒），请稍后重试' : e.message); }
+    finally { clearTimeout(timer); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `请求失败 ${r.status}`);
     // 空板块数据是接口假成功：不算成功、不写缓存，走上次成功数据回退
@@ -38,7 +45,7 @@ async function api(path) {
     try { // 缓存上次成功数据（限大小），接口失败时回退显示并标偏旧
       const txt = JSON.stringify({ t: Date.now(), j });
       if (txt.length < 300000) {
-        const cache = store.get('dd-api-cache', {});
+        const cache = asObj(store.get('dd-api-cache', {}), {});
         cache[path] = txt;
         const keys = Object.keys(cache);
         if (keys.length > 40) keys.slice(0, keys.length - 40).forEach(k => delete cache[k]);
@@ -47,7 +54,7 @@ async function api(path) {
     } catch {}
     return j;
   } catch (e) {
-    const hit = store.get('dd-api-cache', {})[path];
+    const hit = asObj(store.get('dd-api-cache', {}), {})[path];
     if (hit) {
       try {
         const { t, j } = JSON.parse(hit);
@@ -82,11 +89,12 @@ function stamp(source) {
 const MAIN_TABS = [['watch', '自选K线'], ['decision', '决策看板'], ['news', '要闻'], ['market', '大盘'], ['sectors', '板块资金'], ['volume', '量能异动']];
 const MORE_TABS = [['lhb', '游资龙虎榜'], ['sentiment', '全球情绪'], ['cycle', '市场周期'], ['chan', '缠论分析']]; // 策略问股已收入决策看板，不再独立占导航
 const ALL_TABS = [...MAIN_TABS, ...MORE_TABS];
+let decisionTab = 'reports';
 let currentTab = store.get('dd-tab', 'watch');
-if (currentTab === 'strategy') { currentTab = 'decision'; decisionTab = 'strategy'; }
+if (typeof currentTab !== 'string') currentTab = 'watch';
+if (currentTab === 'strategy') { currentTab = 'decision'; decisionTab = 'strategy'; store.set('dd-tab', currentTab); }
 if (!ALL_TABS.some(([k]) => k === currentTab)) currentTab = 'watch';
 let detailStack = []; // {title, render, scrollY}
-let decisionTab = 'reports';
 let chanPreset = null; // 从个股详情一键跳缠论时预置股票
 let listScroll = 0, highlightSecid = null;
 
@@ -208,7 +216,7 @@ $('#settingsBtn').onclick = () => {
 
 // ---------- 自选K线（第一步列表） ----------
 let watchGroup = '全部';
-let watchSort = store.get('dd-watch-sort', 'default');
+let watchSort = store.get('dd-watch-sort', 'default'); if (!['default','pct','price','amount'].includes(watchSort)) watchSort = 'default';
 async function pageWatch(app) {
   const unread = alertLog.filter(a => !a.read).length;
   app.innerHTML = `<div class="page">
@@ -2265,6 +2273,7 @@ if ('serviceWorker' in navigator) {
 }
 
 // ---------- 启动 ----------
+window.__ddBooted = true;
 renderNav();
 renderPage();
 api('/api/health').then(() => stamp('东方财富公开行情')).catch(() => freshness('接口暂时无响应，请稍后刷新'));
