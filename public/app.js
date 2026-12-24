@@ -1471,11 +1471,116 @@ async function pageSectors(app) {
   };
 }
 
+// ---------- 量能异动次日跟踪（独立站本地批次） ----------
+// 独立站无服务端定时快照：每次打开量能页把当日扫描批次存 localStorage 从现在积累，
+// 不回溯编造历史批次。跟踪指标用真实日K（东方财富）计算，未到期显示待跟踪。
+let volTab = 'scan', trackDate = '', trackQuery = '', trackSort = 'd1';
+function saveVolBatch(rows) {
+  const date = rows.find(r => r.date)?.date;
+  if (!date || !rows.length) return;
+  const batches = store.get('dd-vol-batches', {});
+  batches[date] = {
+    date, savedAt: Date.now(),
+    rows: rows.map(r => ({ secid: r.secid, code: r.code, name: r.name, industry: r.industry || null,
+      price: r.price, pct: r.pct, volRatio: r.volRatio, volVsPrev: r.volVsPrev, volVs5d: r.volVs5d,
+      todayVol: r.todayVol, avg5Vol: r.avg5Vol })),
+  };
+  const keys = Object.keys(batches).sort();
+  keys.slice(0, Math.max(0, keys.length - 60)).forEach(k => delete batches[k]); // 只留最近60个批次
+  store.set('dd-vol-batches', batches);
+}
+async function trackBatch(batch) {
+  const out = await Promise.all(batch.rows.map(async (r) => {
+    try {
+      const { bars } = await api(`/api/kline?secid=${r.secid}&klt=101&limit=40`);
+      const i = bars.findIndex(b => b.time === batch.date);
+      if (i < 0) return { ...r, pending: true };
+      const base = bars[i].close;
+      const after = bars.slice(i + 1, i + 6);
+      const at = (n) => after.length >= n ? +(((after[n - 1].close / base) - 1) * 100).toFixed(2) : null;
+      return { ...r, baseClose: base, days: after.length,
+        d1: at(1), d3: at(3), d5: at(5),
+        maxUp: after.length ? +(((Math.max(...after.map(b => b.high)) / base) - 1) * 100).toFixed(2) : null,
+        maxDown: after.length ? +(((Math.min(...after.map(b => b.low)) / base) - 1) * 100).toFixed(2) : null,
+        contVol: after.length && r.avg5Vol ? +(after[0].volume / r.avg5Vol).toFixed(2) : null,
+        lastDate: after.length ? after[after.length - 1].time : null };
+    } catch { return { ...r, pending: true, error: true }; }
+  }));
+  return out;
+}
+const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s.length % 2 ? s[(s.length - 1) / 2] : +(((s[s.length / 2 - 1] + s[s.length / 2]) / 2).toFixed(2)); };
+async function renderTrack(body) {
+  const batches = store.get('dd-vol-batches', {});
+  const dates = Object.keys(batches).sort().reverse();
+  if (!dates.length) {
+    body.innerHTML = `<div class="card empty">还没有跟踪批次。独立站没有服务端定时快照，批次从你打开量能异动页起存进本机浏览器积累（不回溯编造历史）；先看一次「今日扫描」，明天这里就有次日表现。</div>`;
+    return;
+  }
+  if (!dates.includes(trackDate)) trackDate = dates[0];
+  body.innerHTML = `<p class="meta">口径：以扫描日收盘价为基准，跟踪其后 1/3/5 个交易日涨跌、5日内最高/最低、次日量较扫描前5日均量倍数。数据：东方财富日K。批次存本机浏览器，从首次打开起积累，样本少时胜率仅供参考。</p>
+    <div class="chips">${dates.map(d => `<button class="chip ${d === trackDate ? 'active' : ''}" data-tdate="${d}">${d.slice(5)} 批次</button>`).join('')}</div>
+    <div id="trackBody"><div class="empty">计算跟踪中…</div></div>`;
+  body.querySelectorAll('[data-tdate]').forEach(b => b.onclick = () => { trackDate = b.dataset.tdate; renderTrack(body); });
+  const rows = await trackBatch(batches[trackDate]);
+  const matured = rows.filter(r => r.d1 != null);
+  const d1s = matured.map(r => r.d1);
+  const win = matured.length ? Math.round(matured.filter(r => r.d1 > 0).length / matured.length * 100) : null;
+  const avg = d1s.length ? +(d1s.reduce((s, v) => s + v, 0) / d1s.length).toFixed(2) : null;
+  const best = matured.length ? matured.reduce((a, b) => b.d1 > a.d1 ? b : a) : null;
+  const worst = matured.length ? matured.reduce((a, b) => b.d1 < a.d1 ? b : a) : null;
+  const groupWin = (keyFn) => {
+    const g = {};
+    matured.forEach(r => { const k = keyFn(r); if (!k) return; (g[k] ||= []).push(r); });
+    return Object.entries(g).sort((a, b) => b[1].length - a[1].length)
+      .map(([k, v]) => `${esc(k)} ${v.length}只·次日上涨 ${Math.round(v.filter(r => r.d1 > 0).length / v.length * 100)}%`).join('；');
+  };
+  const tier = (r) => r.volVs5d == null ? null : r.volVs5d >= 5 ? '放量≥5倍' : r.volVs5d >= 3 ? '放量3–5倍' : r.volVs5d >= 2 ? '放量2–3倍' : '放量<2倍';
+  const tb = body.querySelector('#trackBody');
+  if (!tb) return;
+  tb.innerHTML = `
+    <div class="grid3">
+      <div class="stat"><div class="label">样本</div><div class="value">${rows.length}</div><div class="note">只 · 已到期 ${matured.length} · 待跟踪 ${rows.length - matured.length}</div></div>
+      <div class="stat"><div class="label">次日上涨比例</div><div class="value">${win == null ? '待跟踪' : win + '%'}</div><div class="note">${matured.length < 20 ? '样本少，仅供参考' : ''}</div></div>
+      <div class="stat"><div class="label">次日平均/中位</div><div class="value" style="font-size:16px">${avg == null ? '—' : pctTxt(avg) + ' / ' + pctTxt(median(d1s))}</div><div class="note">${best ? `最好 ${esc(best.name)} ${pctTxt(best.d1)} · 最差 ${esc(worst.name)} ${pctTxt(worst.d1)}` : '未到期'}</div></div>
+    </div>
+    ${matured.length ? `<div class="card"><h3>分档胜率（次日）</h3>
+      <p class="meta">按板块：${groupWin(r => r.industry) || '暂无'}</p>
+      <p class="meta">按放量倍数：${groupWin(tier) || '暂无'}</p></div>` : ''}
+    <div class="search-wrap"><input id="trackSearch" placeholder="搜跟踪股名称或代码" value="${esc(trackQuery)}"></div>
+    <div class="chips">${[['d1', '按次日涨跌'], ['d5', '按5日涨跌'], ['volVs5d', '按放量倍数'], ['maxUp', '按最高涨幅']].map(([k, l]) =>
+      `<button class="chip ${trackSort === k ? 'active' : ''}" data-tsort="${k}">${l}</button>`).join('')}</div>
+    <div class="card" id="trackList"></div>`;
+  const renderList = () => {
+    const list = rows
+      .filter(r => !trackQuery || r.name.includes(trackQuery) || r.code.includes(trackQuery))
+      .sort((a, b) => (b[trackSort] ?? -Infinity) - (a[trackSort] ?? -Infinity));
+    const box = tb.querySelector('#trackList');
+    box.innerHTML = list.length ? list.map(r => stockRow({ ...r, price: r.baseClose ?? r.price, pct: r.d1 },
+      `<br><span class="code">${esc(r.industry || '板块暂无')} · 扫描日 ${trackDate} · 较5日均量 ${fmt(r.volVs5d, 1)}倍 · 量比 ${fmt(r.volRatio)}<br>${
+        r.d1 == null ? '待跟踪（次日未到期或数据未更新）'
+        : `次日 ${pctTxt(r.d1)} · 3日 ${r.d3 == null ? '待跟踪' : pctTxt(r.d3)} · 5日 ${r.d5 == null ? '待跟踪' : pctTxt(r.d5)} · 最高 ${pctTxt(r.maxUp)} · 回撤 ${pctTxt(r.maxDown)} · 次日量 ${fmt(r.contVol, 1)}倍${r.contVol >= 2 ? '（继续放量）' : ''} · 数据至 ${esc(r.lastDate || '')}`}</span>`)).join('')
+      : '<div class="empty">没有匹配的跟踪股</div>';
+    bindStockRows(box, '量能异动');
+  };
+  renderList();
+  tb.querySelector('#trackSearch').oninput = (e) => { trackQuery = e.target.value.trim(); renderList(); };
+  tb.querySelectorAll('[data-tsort]').forEach(b => b.onclick = () => {
+    trackSort = b.dataset.tsort;
+    tb.querySelectorAll('[data-tsort]').forEach(x => x.classList.toggle('active', x === b));
+    renderList();
+  });
+}
+
 // ---------- 量能异动 + 选股筛选 ----------
 let volQuery = '', volSector = '全部', volSort = 'volVs5d', volShown = 15;
 async function pageVolume(app) {
   app.innerHTML = `<div class="page"><h2>量能异动</h2>
     <p class="sub">全市场放量扫描：量比候选 + 日K计算相对昨日/5日均量 · 每日收盘后数据最完整</p>
+    <div class="chips">
+      <button class="chip ${volTab === 'scan' ? 'active' : ''}" data-vtab="scan">今日扫描</button>
+      <button class="chip ${volTab === 'track' ? 'active' : ''}" data-vtab="track">次日跟踪</button></div>
+    <div id="volTrack" ${volTab === 'track' ? '' : 'hidden'}></div>
+    <div id="volScan" ${volTab === 'scan' ? '' : 'hidden'}>
     <div class="card"><h3>选股筛选器</h3><div class="form-grid">
       <input id="sVol" type="number" step="any" placeholder="量比 ≥">
       <input id="sTurn" type="number" step="any" placeholder="换手率% ≥">
@@ -1485,7 +1590,14 @@ async function pageVolume(app) {
       <input id="sCap" type="number" step="any" placeholder="市值(亿) ≥">
       <input id="sIndustry" placeholder="行业包含，如 银行">
       <button class="btn" id="sRun">筛选</button></div><div id="screenResult"></div></div>
-    <div id="volumeBody"><div class="empty">扫描中（全市场量能计算稍慢）…</div></div></div>`;
+    <div id="volumeBody"><div class="empty">扫描中（全市场量能计算稍慢）…</div></div></div></div>`;
+  app.querySelectorAll('[data-vtab]').forEach(b => b.onclick = () => { volTab = b.dataset.vtab; pageVolume(app); });
+  if (volTab === 'track') {
+    // 跟踪页也先拉一次扫描存当日批次（失败不挡跟踪）
+    api('/api/volume').then(({ rows }) => saveVolBatch(rows)).catch(() => {});
+    await renderTrack(app.querySelector('#volTrack'));
+    return;
+  }
   app.querySelector('#sRun').onclick = async () => {
     const v = (id) => app.querySelector(id).value;
     const params = new URLSearchParams({ minVolRatio: v('#sVol'), minTurnover: v('#sTurn'), minPct: v('#sPctMin'),
@@ -1500,6 +1612,7 @@ async function pageVolume(app) {
     } catch (e) { box.innerHTML = `<p class="meta">${esc(e.message)}</p>`; }
   };
   const { rows } = await api('/api/volume');
+  saveVolBatch(rows);
   stamp('东方财富');
   const sectorsCount = {};
   rows.forEach(r => { if (r.industry) sectorsCount[r.industry] = (sectorsCount[r.industry] || 0) + 1; });

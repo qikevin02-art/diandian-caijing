@@ -3,7 +3,7 @@
    - 应用壳与静态资源缓存，离线也能打开壳；
    - /api/ 行情数据网络优先、绝不缓存，避免拿旧数据冒充实时；
    - 导航网络优先，离线回退缓存首页。 */
-const CACHE = 'diandian-caijing-shell-v3'; // 发版 bump，避免旧 app.js 缓存导致本站K线等问题修了不生效
+const CACHE = 'diandian-caijing-shell-v4'; // 发版 bump，避免旧 app.js 缓存导致本站K线等问题修了不生效
 const SHELL = [
   '/',
   '/index.html',
