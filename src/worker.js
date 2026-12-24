@@ -40,14 +40,17 @@ async function fetchJSON(url, { timeout = 9000, method = 'GET', body = null, hea
 
 // 东方财富 push2 多主机竞速：任一主机返回有效内容即采用（避免慢主机空数据误判）
 async function emGet(path, validate = (j) => j && j.data) {
-  const errs = [];
-  const attempts = EM_HOSTS.map(async (h) => {
-    const j = await fetchJSON(`https://${h}${path}`, { timeout: 8000 });
-    if (!validate(j)) throw new Error('empty');
-    return j;
-  });
-  try { return await Promise.any(attempts); }
-  catch (e) { throw new Error('东方财富接口暂时无响应'); }
+  // 多主机竞速 + 整轮重试：空 diff/空 total 等“假成功”由 validate 判失败，
+  // 绝不把空数据当成功返回（板块资金页曾因此显示行业/概念均为 0）。
+  for (let round = 0; round < 2; round++) {
+    const attempts = EM_HOSTS.map(async (h) => {
+      const j = await fetchJSON(`https://${h}${path}`, { timeout: 8000 });
+      if (!validate(j)) throw new Error('empty');
+      return j;
+    });
+    try { return await Promise.any(attempts); } catch {}
+  }
+  throw new Error('东方财富接口暂时无响应或返回空数据');
 }
 
 async function cached(ctx, key, ttlSec, producer) {
@@ -155,19 +158,34 @@ async function news() {
 // ---------- 板块 ----------
 async function sectors(type = 'industry', pn = 1, pz = 60, sort = 'f3', po = '1', q = '') {
   const fs = type === 'concept' ? 'm:90+t:3+f:!50' : 'm:90+t:2+f:!50';
-  // 搜索时一次取全量再按名称/代码过滤（板块总数数百，接口可返回）
-  const reqPn = q ? 1 : pn, reqPz = q ? 600 : pz;
-  const j = await emGet(`/api/qt/clist/get?pn=${reqPn}&pz=${reqPz}&po=${po === '0' ? 0 : 1}&np=1&fltt=2&invt=2&fid=${sort}&fs=${encodeURIComponent(fs)}&fields=f12,f14,f2,f3,f6,f62,f184,f104,f105,f128,f136`);
-  let rows = (j.data?.diff || []).map(d => ({
+  const fields = 'f12,f14,f2,f3,f6,f62,f184,f104,f105,f128,f136';
+  const valid = (x) => x?.data?.total > 0 && Array.isArray(x.data.diff) && x.data.diff.length > 0 && x.data.diff.some(d => d.f14 && d.f14 !== '-');
+  const page = (p, z) => emGet(`/api/qt/clist/get?pn=${p}&pz=${z}&po=${po === '0' ? 0 : 1}&np=1&fltt=2&invt=2&fid=${sort}&fs=${encodeURIComponent(fs)}&fields=${fields}`, valid);
+  // 搜索需全量过滤，但东方财富单页 pz 上限实测 100（pz=600 只回 100 条，
+  // 曾导致搜「半导体」等排在后面的板块返回 0），故分页并行取全。
+  let j, diff;
+  if (q) {
+    const first = await page(1, 100);
+    const pages = Math.ceil(first.data.total / 100);
+    const rest = await Promise.all(Array.from({ length: pages - 1 }, (_, i) => page(i + 2, 100).catch(() => null)));
+    j = first;
+    diff = [first, ...rest].flatMap(x => x?.data?.diff || []);
+    if (!diff.length) throw new Error('板块数据暂时取不到');
+  } else {
+    j = await page(pn, pz);
+    diff = j.data.diff;
+  }
+  let rows = diff.map(d => ({
     code: d.f12, name: d.f14, price: num(d.f2), pct: num(d.f3), amount: num(d.f6),
     mainInflow: num(d.f62), mainRatio: num(d.f184), upCount: num(d.f104), downCount: num(d.f105),
     leader: d.f128 && d.f128 !== '-' ? d.f128 : null, leaderPct: num(d.f136),
   }));
   if (q) rows = rows.filter(r => (r.name || '').includes(q) || (r.code || '').includes(q));
-  return { total: q ? rows.length : (j.data?.total || 0), rows };
+  return { total: q ? rows.length : j.data.total, rows, updatedAt: nowISO() };
 }
 async function sectorStocks(code, pz = 50) {
-  const j = await emGet(`/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${encodeURIComponent('b:' + code)}&fields=${QUOTE_FIELDS}`);
+  const j = await emGet(`/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${encodeURIComponent('b:' + code)}&fields=${QUOTE_FIELDS}`,
+    (x) => Array.isArray(x?.data?.diff) && x.data.diff.length > 0);
   return (j.data?.diff || []).map(d => ({ ...mapQuote(d), secid: `${String(d.f12).startsWith('6') || String(d.f12).startsWith('9') ? 1 : 0}.${d.f12}` }));
 }
 

@@ -31,6 +31,9 @@ async function api(path) {
     const r = await fetch(path);
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `请求失败 ${r.status}`);
+    // 空板块数据是接口假成功：不算成功、不写缓存，走上次成功数据回退
+    if (path.startsWith('/api/sectors?') && !/[?&]q=/.test(path) && !(j.rows?.length && j.total > 0)) throw new Error('板块数据暂时取不到');
+    if (path.startsWith('/api/sector-stocks') && !j.rows?.length) throw new Error('成分股数据暂时取不到');
     lastFetchStaleAt = null;
     try { // 缓存上次成功数据（限大小），接口失败时回退显示并标偏旧
       const txt = JSON.stringify({ t: Date.now(), j });
@@ -48,6 +51,7 @@ async function api(path) {
     if (hit) {
       try {
         const { t, j } = JSON.parse(hit);
+        if (path.startsWith('/api/sectors?') && !/[?&]q=/.test(path) && !(j.rows?.length && j.total > 0)) throw e; // 旧版缓存的空数据直接弃用
         lastFetchStaleAt = t;
         freshness(`数据偏旧 · 上次成功 ${new Date(t).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}`);
         return { ...j, _stale: true, _staleAt: t };
@@ -1388,9 +1392,9 @@ async function pageMarket(app) {
 }
 
 // ---------- 板块资金 ----------
-let sectorType = 'industry', sectorSort = 'f3', sectorPage = 1, sectorQuery = '', sectorRows = [], sectorTotal = 0;
+let sectorType = 'industry', sectorSort = 'f3', sectorPage = 1, sectorQuery = '', sectorRows = [], sectorTotal = 0, sectorTop = [], sectorError = '';
 async function pageSectors(app) {
-  sectorPage = 1; sectorRows = [];
+  sectorPage = 1; sectorRows = []; sectorTop = []; sectorError = '';
   app.innerHTML = `<div class="page"><h2>板块资金</h2>
     <p class="sub" id="sectorSub">加载中…</p>
     <div class="search-wrap"><input id="sectorSearch" placeholder="搜板块，如 半导体 / 银行 / 新能源" value="${esc(sectorQuery)}"></div>
@@ -1400,21 +1404,29 @@ async function pageSectors(app) {
       <button class="chip ${sectorSort === 'f3' ? 'active' : ''}" data-sort="f3">按涨跌幅</button>
       <button class="chip ${sectorSort === 'f62' ? 'active' : ''}" data-sort="f62">按主力净流入</button>
       <button class="chip ${sectorSort === 'f6' ? 'active' : ''}" data-sort="f6">按成交额</button></div>
+    <div class="card" id="sectorTop"><h3>主力资金净流入前 8 名（亿元）</h3><div class="empty">加载中…</div></div>
     <div class="card" id="sectorList"><div class="empty">加载板块…</div></div>
     <p style="text-align:center"><button class="btn ghost" id="moreSectors">加载更多</button></p></div>`;
   const render = () => {
+    const topBox = app.querySelector('#sectorTop');
+    topBox.innerHTML = '<h3>主力资金净流入前 8 名（亿元）</h3>' + (sectorTop.length
+      ? sectorTop.map(s => `<button class="list-row" data-sector='${esc(JSON.stringify(s))}'><span class="grow"><span class="name">${esc(s.name)}</span> <span class="code">${esc(s.code)}</span></span><span class="price ${cls(s.mainInflow)}">${fmtYi(s.mainInflow)}</span></button>`).join('')
+      : `<div class="empty">${sectorError ? '资金排行暂时取不到，请稍后重试' : '加载中…'}</div>`);
     const box = app.querySelector('#sectorList');
     box.innerHTML = sectorRows.length ? sectorRows.map(s => `<button class="list-row" data-sector='${esc(JSON.stringify(s))}'>
       <span class="grow"><span class="name">${esc(s.name)}</span> <span class="code">${esc(s.code)}</span><br>
       <span class="meta">主力净流入 ${fmtYi(s.mainInflow)} · 成交额 ${fmtYi(s.amount)}${s.leader ? ' · 领涨 ' + esc(s.leader) : ''}</span></span>
       <span class="price ${cls(s.pct)}">${pctTxt(s.pct)}</span></button>`).join('')
-      : '<div class="empty">没搜到这个板块，换个词试试</div>';
+      : `<div class="empty">${sectorQuery ? '没搜到这个板块，换个词试试' : '板块数据暂时取不到，请稍后重试'}<br><br><button class="btn" id="sectorRetry">重新加载</button></div>`;
     const more = app.querySelector('#moreSectors');
     more.style.display = sectorRows.length < sectorTotal ? '' : 'none';
     more.textContent = `加载更多（已显示 ${sectorRows.length} / ${sectorTotal}）`;
-    app.querySelector('#sectorSub').textContent =
-      `共 ${sectorTotal} 个${sectorType === 'industry' ? '行业' : '概念'}板块（含细分行业）${sectorQuery ? ` · 搜索「${sectorQuery}」` : ''} · 点板块看成分股`;
-    box.querySelectorAll('[data-sector]').forEach(b => b.onclick = () => {
+    app.querySelector('#sectorSub').textContent = sectorTotal > 0
+      ? `共 ${sectorTotal} 个${sectorType === 'industry' ? '行业' : '概念'}板块（含细分行业）${sectorQuery ? ` · 搜索「${sectorQuery}」` : ''} · 点板块看成分股`
+      : (sectorQuery ? `搜索「${sectorQuery}」无结果` : '板块数据加载失败，可点重新加载');
+    const retry = app.querySelector('#sectorRetry');
+    if (retry) retry.onclick = () => pageSectors(app);
+    app.querySelectorAll('[data-sector]').forEach(b => b.onclick = () => {
       const s = JSON.parse(b.dataset.sector);
       openDetail('板块资金', async (d) => {
         d.innerHTML = `<h2>${esc(s.name)}</h2><p class="sub">${esc(s.code)} · 涨跌 ${pctTxt(s.pct)} · 主力净流入 ${fmtYi(s.mainInflow)}</p><div class="card" id="sectorStocks"><div class="empty">加载成分股…</div></div>`;
@@ -1426,14 +1438,21 @@ async function pageSectors(app) {
     });
   };
   const load = async (append) => {
-    const data = await api(`/api/sectors?type=${sectorType}&pn=${sectorPage}&pz=60&sort=${sectorSort}` +
-      (sectorQuery ? '&q=' + encodeURIComponent(sectorQuery) : ''));
+    const [data, top] = await Promise.all([
+      api(`/api/sectors?type=${sectorType}&pn=${sectorPage}&pz=60&sort=${sectorSort}` +
+        (sectorQuery ? '&q=' + encodeURIComponent(sectorQuery) : '')),
+      append || sectorQuery ? Promise.resolve(null)
+        : api(`/api/sectors?type=${sectorType}&pn=1&pz=8&sort=f62&po=1`).catch(() => null),
+    ]);
     stamp('东方财富');
+    sectorError = '';
     sectorTotal = data.total;
     sectorRows = append ? [...sectorRows, ...data.rows] : data.rows;
+    if (top?.rows?.length) sectorTop = top.rows;
+    else if (!append && !sectorQuery && sectorSort === 'f62') sectorTop = sectorRows.slice(0, 8);
     render();
   };
-  await load(false);
+  try { await load(false); } catch (err) { sectorError = err.message; sectorRows = []; sectorTotal = 0; sectorTop = []; render(); }
   app.querySelectorAll('[data-type]').forEach(b => b.onclick = () => { sectorType = b.dataset.type; pageSectors(app); });
   app.querySelectorAll('[data-sort]').forEach(b => b.onclick = () => { sectorSort = b.dataset.sort; pageSectors(app); });
   let timer;
