@@ -25,7 +25,68 @@ const fmt = (v, d = 2) => v == null || Number.isNaN(v) ? '—' : Number(v).toLoc
 const fmtYi = (v) => v == null ? '—' : Math.abs(v) >= 1e12 ? fmt(v / 1e12) + '万亿' : Math.abs(v) >= 1e8 ? fmt(v / 1e8) + '亿' : Math.abs(v) >= 1e4 ? fmt(v / 1e4) + '万' : fmt(v, 0);
 const cls = (v) => v == null || v === 0 ? 'flat' : v > 0 ? 'up' : 'down';
 const pctTxt = (v) => v == null ? '—' : (v > 0 ? '+' : '') + fmt(v) + '%';
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => t.hidden = true, 2600); }
+/* 克制动效：Anime.js（MIT，本地打包）做数字/卡片入场，AutoAnimate（MIT，本地打包）做列表让位，
+   通知堆叠滑出为借鉴 Sonner 质感的原生实现（本站非 React，不引入 React 库）。 */
+const REDUCED_MOTION = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+function toast(msg) {
+  const box = $('#toast'); box.hidden = false;
+  while (box.children.length >= 3) box.firstElementChild.remove();
+  const item = document.createElement('div');
+  item.className = 'toast-item'; item.textContent = msg;
+  box.appendChild(item);
+  if (!REDUCED_MOTION && window.anime) anime({ targets: item, translateY: [16, 0], opacity: [0, 1], scale: [.97, 1], duration: 320, easing: 'easeOutCubic' });
+  setTimeout(() => {
+    const done = () => { item.remove(); if (!box.children.length) box.hidden = true; };
+    if (!REDUCED_MOTION && window.anime) anime({ targets: item, translateY: 8, opacity: 0, duration: 220, easing: 'easeInCubic', complete: done });
+    else done();
+  }, 2600);
+}
+function animateNumber(el) {
+  if (REDUCED_MOTION || !window.anime || el.dataset.ddAnimated) return;
+  const raw = el.textContent.trim();
+  const m = raw.match(/^([+-]?[\d,]+(?:\.\d+)?)(.*)$/);
+  if (!m) return;
+  const target = parseFloat(m[1].replace(/,/g, ''));
+  if (!Number.isFinite(target) || target === 0) return;
+  el.dataset.ddAnimated = '1';
+  const decimals = (m[1].split('.')[1] || '').length, suffix = m[2] || '';
+  const state = { v: target * 0.985 };
+  anime({ targets: state, v: target, duration: 650, easing: 'easeOutCubic',
+    update: () => { el.textContent = state.v.toLocaleString('zh-CN', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) + suffix; },
+    complete: () => { el.textContent = raw; } });
+}
+function enhanceMotion(root = document) {
+  if (REDUCED_MOTION) return;
+  // 列表增删/排序平滑让位（只挂直接含列表行的容器，不碰 K 线容器）
+  if (window.autoAnimate) {
+    root.querySelectorAll('.list-row').forEach(row => {
+      const parent = row.parentElement;
+      if (parent && !parent.dataset.ddAuto && !parent.closest('.chart-box,.landscape')) {
+        parent.dataset.ddAuto = '1';
+        try { autoAnimate(parent, { duration: 260, easing: 'ease-out' }); } catch {}
+      }
+    });
+  }
+  // 关键数字轻微跳动（大盘统计/个股大价/决策分数），列表小价不跳，避免眼花
+  root.querySelectorAll('.big-price, .stat .value, .score-big').forEach(animateNumber);
+  // 卡片入场：每页前 6 张、含图表的卡片跳过，避免影响 K 线尺寸与滑动；短时间重复渲染不重播，避免闪烁
+  if (window.anime && Date.now() - (enhanceMotion._lastCard || 0) > 700) {
+    enhanceMotion._lastCard = Date.now();
+    const cards = [...root.querySelectorAll('.page .card:not([data-dd-entered])')]
+      .filter(c => !c.querySelector('.chart-el, canvas, iframe')).slice(0, 6);
+    cards.forEach(c => c.dataset.ddEntered = '1');
+    if (cards.length) anime({ targets: cards, opacity: [0, 1], translateY: [8, 0], duration: 380, delay: anime.stagger(45), easing: 'easeOutCubic', clearProps: 'transform,opacity' });
+  }
+}
+let motionTimer = null;
+new MutationObserver((mutations) => {
+  // K 线滑动时 readout 等内部变化不触发扫描，保证滑动性能；只响应新增卡片/列表/关键数字
+  const relevant = mutations.some(m => [...m.addedNodes].some(n => n.nodeType === 1 &&
+    !n.closest?.('.chart-box,.landscape') &&
+    (n.matches?.('.card,.list-row,.big-price,.stat,.score-big') || n.querySelector?.('.card,.list-row,.big-price,.stat,.score-big'))));
+  if (!relevant) return;
+  clearTimeout(motionTimer); motionTimer = setTimeout(() => enhanceMotion($('#app')), 60);
+}).observe(document.getElementById('app'), { childList: true, subtree: true });
 const RULE_NOTE = '规则模型打分，仅供参考，不构成买卖建议';
 let lastFetchStaleAt = null; // 接口失败回退上次成功数据时的时间
 async function api(path) {
@@ -143,7 +204,7 @@ window.addEventListener('popstate', () => { if (detailStack.length) backDetail()
 function renderDetail() {
   const top = detailStack[detailStack.length - 1];
   const app = $('#app');
-  app.innerHTML = `<div class="page"><button class="back-btn" id="backBtn">← 返回${esc(top.title)}</button><div id="detailBody"></div></div>`;
+  app.innerHTML = `<div class="page page-detail"><button class="back-btn" id="backBtn">← 返回${esc(top.title)}</button><div id="detailBody"></div></div>`;
   $('#backBtn').onclick = () => history.back();
   top.render($('#detailBody'));
 }

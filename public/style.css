@@ -117,3 +117,17 @@ body{overflow-x:hidden}
 svg.equity{width:100%;height:auto;display:block}
 @media(max-width:560px){.tagline{display:none}.head-meta{font-size:11px}}
 .head-actions{display:flex;gap:6px;flex:none}
+
+/* 克制动效：通知堆叠（Sonner 质感原生复刻）、详情滑入、按压反馈 */
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:200;display:flex;flex-direction:column;align-items:center;gap:8px;max-width:92vw;pointer-events:none;background:none;color:inherit;border-radius:0;padding:0;box-shadow:none}
+.toast[hidden]{display:none}
+.toast-item{background:var(--text);color:var(--bg);border-radius:999px;padding:11px 22px;font-size:15px;box-shadow:0 10px 30px rgba(0,0,0,.18);text-align:center;max-width:92vw;overflow-wrap:anywhere}
+.page-detail{animation:detailIn .28s cubic-bezier(.22,.8,.3,1)}
+@keyframes detailIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+.btn,.chip,.pill-btn,.nav-tab,.list-row{transition:transform .15s ease,background-color .18s ease,color .18s ease}
+.btn:active,.chip:active,.pill-btn:active{transform:scale(.97)}
+@media (prefers-reduced-motion:reduce){
+  .page,.page-detail{animation:none}
+  .btn,.chip,.pill-btn,.nav-tab,.list-row{transition:none}
+  .btn:active,.chip:active,.pill-btn:active{transform:none}
+}
